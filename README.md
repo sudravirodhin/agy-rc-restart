@@ -31,7 +31,7 @@ When running commands from inside an active Antigravity Remote Control session (
 agy plugin install https://github.com/sudravirodhin/agy-rc-restart
 ```
 
-Or copy the repository contents into `~/.gemini/config/plugins/agy-rc-restart/`.
+> Note: `agy plugin install` installs the plugin and bundled skill scripts under `~/.gemini/config/plugins/agy-rc-restart/` (on older `agy` CLI builds, clone the repo and run `agy plugin install .` inside it). If you also want `agy-rc-restart` directly on your shell `PATH` (`~/.local/bin`), run `./install.sh` (Unix) or `.\install.ps1` (Windows) from Option 2.
 
 ### Option 2 — Install CLI on `PATH` (+ optional Skill / Plugin)
 
