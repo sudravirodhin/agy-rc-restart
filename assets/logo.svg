@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="agy-rc-restart logo">
+  <rect x="14" y="14" width="100" height="100" rx="22" fill="#0F172A" stroke="#14B8A6" stroke-width="4"/>
+  <path d="M64 32 A32 32 0 1 1 36.3 48" fill="none" stroke="#2DD4BF" stroke-width="8" stroke-linecap="round"/>
+  <polygon points="34,32 52,36 39,51" fill="#2DD4BF"/>
+  <circle cx="64" cy="64" r="10" fill="#38BDF8"/>
+  <circle cx="64" cy="64" r="4.5" fill="#0F172A"/>
+</svg>

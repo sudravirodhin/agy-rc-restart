@@ -1,0 +1,640 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# On Windows (Git Bash / MSYS2 / Cygwin), delegate to the PowerShell implementation
+# unless AGY_RC_FORCE_POSIX=1 is set for POSIX testing.
+if [[ -z "${AGY_RC_FORCE_POSIX:-}" ]]; then
+  case "$(uname -s 2>/dev/null || true)" in
+    MINGW*|MSYS*|CYGWIN*)
+      _win_script_dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+      _ps_script="$(cygpath -w "${_win_script_dir}/agy-rc-restart.ps1" 2>/dev/null || printf '%s\n' "${_win_script_dir}/agy-rc-restart.ps1")"
+      exec powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$_ps_script" "$@"
+      ;;
+  esac
+fi
+
+# Detached/service-safe restarter for the Antigravity Remote Control daemon.
+# Runs `agy remote-control stop`, `agy update`, then `agy remote-control start --name ...`
+# inside an isolated transient systemd user unit (or setsid/nohup fallback) so calling
+# it from a Remote Control session cannot kill the restart mid-flight.
+
+default_host_name() {
+  hostname -s 2>/dev/null || hostname 2>/dev/null || printf 'localhost'
+}
+
+iso_now() {
+  date '+%Y-%m-%dT%H:%M:%S%z'
+}
+
+resolve_self() {
+  local target="$1"
+  local dir link
+
+  if [[ "$target" != */* ]] && command -v "$target" >/dev/null 2>&1; then
+    target="$(command -v "$target")"
+  fi
+
+  if command -v readlink >/dev/null 2>&1; then
+    if dir="$(readlink -f "$target" 2>/dev/null)" && [[ -n "$dir" ]]; then
+      printf '%s\n' "$dir"
+      return 0
+    fi
+  fi
+
+  if command -v realpath >/dev/null 2>&1; then
+    if dir="$(realpath "$target" 2>/dev/null)" && [[ -n "$dir" ]]; then
+      printf '%s\n' "$dir"
+      return 0
+    fi
+  fi
+
+  while [[ -L "$target" ]]; do
+    dir="$(cd -P -- "$(dirname -- "$target")" && pwd -P)"
+    link="$(readlink -- "$target")"
+    if [[ "$link" == /* ]]; then
+      target="$link"
+    else
+      target="${dir}/${link}"
+    fi
+  done
+
+  dir="$(cd -P -- "$(dirname -- "$target")" && pwd -P)"
+  printf '%s/%s\n' "$dir" "$(basename -- "$target")"
+}
+
+NAME="${AGY_RC_NAME:-$(default_host_name)}"
+AGY_BIN="${AGY_BIN:-}"
+LOG_FILE="${AGY_RC_LOG:-${XDG_CACHE_HOME:-${HOME}/.cache}/antigravity/rc-restart.log}"
+SESSION=0
+DO_UPDATE=1
+SYNC=0
+DRY_RUN=0
+SHOW_STATUS=0
+SHOW_LOGS=0
+TAIL_LINES=30
+WAIT_PID=0
+WORKER=0
+DELAY=""
+LOCK_DIR=""
+CREATED_LOCK=0
+
+usage() {
+  cat <<'EOF'
+Usage: agy-rc-restart [options]
+
+Update `agy` and restart the Antigravity Remote Control daemon detached in the background like a service.
+
+Options:
+  --name <name>     Instance name for `agy remote-control start --name`
+EOF
+  printf '                    (default: %s, or $AGY_RC_NAME)\n' "$(default_host_name)"
+  cat <<'EOF'
+  --session         Pass --session to `agy remote-control start` (login-scoped)
+  --no-update       Skip running `agy update` before starting the daemon
+  --skip-update     Alias for --no-update
+  --delay <secs>    Seconds to wait before stopping (default: 1 detached, 0 with --sync)
+  --wait-pid <pid>  Wait up to 90s for an interactive agy PID to exit before stopping
+  --sync            Run inline in the foreground instead of detaching
+  --foreground      Alias for --sync
+  --dry-run         Print resolved launcher, paths, and commands without executing
+  --status          Show read-only daemon, lock, and recent restart log status
+  --logs [N]        Print the last N lines of the restart log (default: 30)
+  --tail <N>        Same as --logs <N>
+  -h, --help        Show this help message
+EOF
+}
+
+resolve_agy_bin() {
+  if [[ -n "$AGY_BIN" ]]; then
+    if [[ -x "$AGY_BIN" ]]; then
+      return 0
+    fi
+    echo "Error: AGY_BIN='$AGY_BIN' is not executable." >&2
+    return 1
+  fi
+
+  if [[ -x "${HOME}/.local/bin/agy" ]]; then
+    AGY_BIN="${HOME}/.local/bin/agy"
+    return 0
+  fi
+
+  if command -v agy >/dev/null 2>&1; then
+    AGY_BIN="$(command -v agy)"
+    return 0
+  fi
+
+  local candidate
+  for candidate in /opt/homebrew/bin/agy /usr/local/bin/agy; do
+    if [[ -x "$candidate" ]]; then
+      AGY_BIN="$candidate"
+      return 0
+    fi
+  done
+
+  echo "Error: could not find executable 'agy' binary (checked AGY_BIN, ${HOME}/.local/bin/agy, PATH, /opt/homebrew/bin/agy, /usr/local/bin/agy)." >&2
+  return 1
+}
+
+ensure_systemd_env() {
+  local uid
+  uid="$(id -u)"
+  if [[ -z "${XDG_RUNTIME_DIR:-}" && -d "/run/user/${uid}" ]]; then
+    export XDG_RUNTIME_DIR="/run/user/${uid}"
+  fi
+  if [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" && -n "${XDG_RUNTIME_DIR:-}" && -S "${XDG_RUNTIME_DIR}/bus" ]]; then
+    export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR}/bus"
+  fi
+}
+
+prepare_log_file() {
+  local dir
+  dir="$(dirname "$LOG_FILE")"
+  if ! (mkdir -p "$dir" 2>/dev/null && : >> "$LOG_FILE" 2>/dev/null); then
+    LOG_FILE="/tmp/agy-rc-restart-$(id -u).log"
+    : >> "$LOG_FILE"
+  fi
+}
+
+rotate_log_file() {
+  local max_bytes=524288
+  local keep_lines=500
+  local size tmp_file
+
+  if [[ ! -f "$LOG_FILE" ]]; then
+    return 0
+  fi
+
+  size="$(wc -c < "$LOG_FILE" 2>/dev/null | tr -d '[:space:]' || printf '0')"
+  if [[ "$size" =~ ^[0-9]+$ ]] && (( size > max_bytes )); then
+    tmp_file="${LOG_FILE}.tmp.$$"
+    if tail -n "$keep_lines" "$LOG_FILE" > "$tmp_file" 2>/dev/null; then
+      mv "$tmp_file" "$LOG_FILE" 2>/dev/null || rm -f "$tmp_file" 2>/dev/null || true
+    else
+      rm -f "$tmp_file" 2>/dev/null || true
+    fi
+  fi
+}
+
+log_line() {
+  local msg="$1"
+  printf '%s\n' "$msg" >> "$LOG_FILE"
+  printf '%s\n' "$msg"
+}
+
+run_logged() {
+  "$@" 2>&1 | tee -a "$LOG_FILE"
+}
+
+get_daemon_serve_pids() {
+  { ps -eo pid,args 2>/dev/null || true; } | awk -v self="$$" '
+    $1 ~ /^[0-9]+$/ && $1 != self && $0 ~ /(^|\/|[[:space:]])agy(\.exe)?[[:space:]]+remote-control[[:space:]]+serve([[:space:]]|$)/ {
+      print $1
+    }
+  '
+}
+
+show_log_tail() {
+  local line_count="$1"
+  local total_lines show_count
+
+  if [[ ! -f "$LOG_FILE" ]]; then
+    echo "Log file not found: $LOG_FILE"
+    return 0
+  fi
+
+  if [[ ! -s "$LOG_FILE" ]]; then
+    echo "Log file is empty: $LOG_FILE"
+    return 0
+  fi
+
+  if (( line_count < 1 )); then
+    line_count=1
+  fi
+
+  total_lines="$(awk 'END { print NR }' "$LOG_FILE" 2>/dev/null || printf '0')"
+  if (( total_lines <= line_count )); then
+    show_count="$total_lines"
+  else
+    show_count="$line_count"
+  fi
+
+  echo "=== $LOG_FILE (last $show_count of $total_lines lines) ==="
+  tail -n "$line_count" "$LOG_FILE"
+  return 0
+}
+
+show_status_report() {
+  local agy_ver serve_pids pid_list log_dir lock_path lock_present
+
+  agy_ver="$("$AGY_BIN" --version 2>&1 | tr '\r\n' '  ' | sed 's/[[:space:]]*$//' || true)"
+  if [[ -z "$agy_ver" ]]; then
+    agy_ver="unknown"
+  fi
+
+  echo "=== Antigravity Remote Control Status ==="
+  echo "agy binary:        $AGY_BIN ($agy_ver)"
+  { "$AGY_BIN" remote-control status 2>&1 || true; } | sed 's/^/  /'
+
+  serve_pids="$(get_daemon_serve_pids | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
+  if [[ -n "$serve_pids" ]]; then
+    pid_list="${serve_pids// /, }"
+    echo "Daemon process:    PID(s) $pid_list"
+  else
+    echo "Daemon process:    not running"
+  fi
+
+  log_dir="$(dirname "$LOG_FILE")"
+  lock_path="${log_dir}/rc-restart.lock.d"
+  if [[ -d "$lock_path" ]]; then
+    lock_present="true"
+  else
+    lock_present="false"
+  fi
+  echo "Restart lock:      $lock_path (present=$lock_present)"
+  echo ""
+  show_log_tail 8
+  return 0
+}
+
+cleanup_lock() {
+  if (( CREATED_LOCK == 1 )) && [[ -n "$LOCK_DIR" && -d "$LOCK_DIR" ]]; then
+    rm -f "${LOCK_DIR}/owner" 2>/dev/null || true
+    rmdir "$LOCK_DIR" 2>/dev/null || true
+    CREATED_LOCK=0
+  fi
+}
+
+acquire_worker_lock() {
+  local log_dir attempt owner_line owner_pid lock_epoch now_epoch is_fresh owner_alive
+  log_dir="$(dirname "$LOG_FILE")"
+  LOCK_DIR="${log_dir}/rc-restart.lock.d"
+
+  for attempt in 1 2; do
+    if mkdir "$LOCK_DIR" 2>/dev/null; then
+      printf '%s|%s\n' "$$" "$(date +%s)" > "${LOCK_DIR}/owner"
+      CREATED_LOCK=1
+      return 0
+    fi
+
+    owner_line=""
+    if [[ -f "${LOCK_DIR}/owner" ]]; then
+      owner_line="$(cat "${LOCK_DIR}/owner" 2>/dev/null || true)"
+    fi
+
+    owner_pid=""
+    lock_epoch=""
+    IFS='|' read -r owner_pid lock_epoch _ <<< "$owner_line"
+
+    now_epoch="$(date +%s)"
+    is_fresh=0
+    if [[ "$lock_epoch" =~ ^[0-9]+$ ]] && (( (now_epoch - lock_epoch) < 900 )); then
+      is_fresh=1
+    fi
+
+    owner_alive=0
+    if [[ "$owner_pid" =~ ^[0-9]+$ ]] && (( owner_pid > 0 )) && (( owner_pid != $$ )); then
+      if kill -0 "$owner_pid" 2>/dev/null; then
+        owner_alive=1
+      fi
+    fi
+
+    if (( owner_alive == 1 )) && (( is_fresh == 1 )); then
+      log_line "[$(iso_now)] Skipping restart: another agy-rc-restart worker (PID $owner_pid) holds active lock '$LOCK_DIR'."
+      return 1
+    fi
+
+    rm -f "${LOCK_DIR}/owner" 2>/dev/null || true
+    rmdir "$LOCK_DIR" 2>/dev/null || true
+  done
+
+  log_line "[$(iso_now)] Skipping restart: unable to acquire lock '$LOCK_DIR'."
+  return 1
+}
+
+has_user_systemd() {
+  command -v systemd-run >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1
+}
+
+run_worker() {
+  local start_args start_rc elapsed
+  prepare_log_file
+  rotate_log_file
+
+  if ! acquire_worker_lock; then
+    return 0
+  fi
+  trap cleanup_lock EXIT INT TERM
+
+  start_args=(remote-control start --name "$NAME")
+  if (( SESSION == 1 )); then
+    start_args+=(--session)
+  fi
+
+  log_line "[$(iso_now)] Starting Antigravity Remote Control restart (name='$NAME', session=$SESSION, update=$DO_UPDATE, delay=${DELAY}s, wait_pid=$WAIT_PID, agy='$AGY_BIN')"
+
+  if (( DELAY > 0 )); then
+    sleep "$DELAY"
+  fi
+
+  if (( WAIT_PID > 0 )); then
+    if kill -0 "$WAIT_PID" 2>/dev/null; then
+      log_line "[$(iso_now)] Waiting up to 90s for PID $WAIT_PID to exit..."
+      elapsed=0
+      while (( elapsed < 90 )) && kill -0 "$WAIT_PID" 2>/dev/null; do
+        sleep 2
+        elapsed=$((elapsed + 2))
+      done
+      if kill -0 "$WAIT_PID" 2>/dev/null; then
+        log_line "[$(iso_now)] Timed out after 90s waiting for PID $WAIT_PID; proceeding."
+      else
+        log_line "[$(iso_now)] PID $WAIT_PID exited cleanly."
+      fi
+    else
+      log_line "[$(iso_now)] PID $WAIT_PID is already closed."
+    fi
+  fi
+
+  log_line "[$(iso_now)] Stopping daemon..."
+  if ! run_logged "$AGY_BIN" remote-control stop; then
+    log_line "[$(iso_now)] Note: 'agy remote-control stop' returned non-zero (continuing)."
+  fi
+
+  if (( DO_UPDATE == 1 )); then
+    log_line "[$(iso_now)] Updating agy: $AGY_BIN update"
+    if ! run_logged "$AGY_BIN" update </dev/null; then
+      log_line "[$(iso_now)] Warning: 'agy update' failed (continuing to start daemon)."
+    fi
+  fi
+
+  sleep 1
+
+  start_rc=0
+  log_line "[$(iso_now)] Starting daemon: $AGY_BIN ${start_args[*]}"
+  if ! run_logged "$AGY_BIN" "${start_args[@]}"; then
+    start_rc=$?
+    log_line "[$(iso_now)] Warning: 'agy remote-control start' failed (exit $start_rc); retrying once after 3s..."
+    sleep 3
+    if run_logged "$AGY_BIN" "${start_args[@]}"; then
+      start_rc=0
+    else
+      start_rc=$?
+      log_line "[$(iso_now)] Error: 'agy remote-control start' retry failed (exit $start_rc)."
+    fi
+  fi
+
+  sleep 3
+
+  log_line "[$(iso_now)] Checking daemon status..."
+  run_logged "$AGY_BIN" remote-control status || true
+  log_line "[$(iso_now)] Restart sequence finished."
+
+  return "$start_rc"
+}
+
+while (($# > 0)); do
+  case "$1" in
+    --name)
+      if (($# < 2)) || [[ -z "$2" ]]; then
+        echo "Error: --name requires a non-empty value." >&2
+        exit 2
+      fi
+      NAME="$2"
+      shift 2
+      ;;
+    --name=*)
+      NAME="${1#*=}"
+      if [[ -z "$NAME" ]]; then
+        echo "Error: --name requires a non-empty value." >&2
+        exit 2
+      fi
+      shift
+      ;;
+    --session)
+      SESSION=1
+      shift
+      ;;
+    --no-update|--skip-update)
+      DO_UPDATE=0
+      shift
+      ;;
+    --delay)
+      if (($# < 2)) || [[ ! "$2" =~ ^[0-9]+$ ]]; then
+        echo "Error: --delay requires a non-negative integer (seconds)." >&2
+        exit 2
+      fi
+      DELAY="$2"
+      shift 2
+      ;;
+    --delay=*)
+      DELAY="${1#*=}"
+      if [[ ! "$DELAY" =~ ^[0-9]+$ ]]; then
+        echo "Error: --delay requires a non-negative integer (seconds)." >&2
+        exit 2
+      fi
+      shift
+      ;;
+    --wait-pid)
+      if (($# < 2)) || [[ ! "$2" =~ ^[0-9]+$ ]]; then
+        echo "Error: --wait-pid requires a non-negative integer PID." >&2
+        exit 2
+      fi
+      WAIT_PID="$2"
+      shift 2
+      ;;
+    --wait-pid=*)
+      WAIT_PID="${1#*=}"
+      if [[ ! "$WAIT_PID" =~ ^[0-9]+$ ]]; then
+        echo "Error: --wait-pid requires a non-negative integer PID." >&2
+        exit 2
+      fi
+      shift
+      ;;
+    --sync|--foreground)
+      SYNC=1
+      shift
+      ;;
+    --dry-run)
+      DRY_RUN=1
+      shift
+      ;;
+    --status)
+      SHOW_STATUS=1
+      shift
+      ;;
+    --logs)
+      SHOW_LOGS=1
+      if (($# >= 2)) && [[ "$2" =~ ^[1-9][0-9]*$ ]]; then
+        TAIL_LINES="$2"
+        shift 2
+      else
+        shift
+      fi
+      ;;
+    --logs=*)
+      TAIL_LINES="${1#*=}"
+      if [[ ! "$TAIL_LINES" =~ ^[1-9][0-9]*$ ]]; then
+        echo "Error: --logs=<N> requires a positive integer line count." >&2
+        exit 2
+      fi
+      SHOW_LOGS=1
+      shift
+      ;;
+    --tail)
+      if (($# < 2)) || [[ ! "$2" =~ ^[1-9][0-9]*$ ]]; then
+        echo "Error: --tail requires a positive integer line count." >&2
+        exit 2
+      fi
+      SHOW_LOGS=1
+      TAIL_LINES="$2"
+      shift 2
+      ;;
+    --tail=*)
+      TAIL_LINES="${1#*=}"
+      if [[ ! "$TAIL_LINES" =~ ^[1-9][0-9]*$ ]]; then
+        echo "Error: --tail=<N> requires a positive integer line count." >&2
+        exit 2
+      fi
+      SHOW_LOGS=1
+      shift
+      ;;
+    --_worker)
+      WORKER=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "Error: unknown option '$1'." >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [[ -z "$DELAY" ]]; then
+  if (( SYNC == 1 )); then
+    DELAY=0
+  else
+    DELAY=1
+  fi
+fi
+
+if (( SHOW_LOGS == 1 )) && (( SHOW_STATUS == 0 )); then
+  show_log_tail "$TAIL_LINES"
+  exit $?
+fi
+
+resolve_agy_bin
+ensure_systemd_env
+
+if (( SHOW_STATUS == 1 )); then
+  show_status_report
+  exit $?
+fi
+
+if (( DRY_RUN == 1 )); then
+  start_cmd="\"$AGY_BIN\" remote-control start --name \"$NAME\""
+  if (( SESSION == 1 )); then
+    start_cmd+=" --session"
+  fi
+
+  if (( SYNC == 1 )); then
+    mode="foreground (--sync)"
+    launcher="inline"
+  elif has_user_systemd; then
+    mode="detached (transient systemd user unit)"
+    launcher="systemd-run --user --collect --no-block"
+  elif command -v setsid >/dev/null 2>&1; then
+    mode="detached (setsid/nohup fallback)"
+    launcher="setsid nohup"
+  else
+    mode="detached (nohup fallback)"
+    launcher="nohup"
+  fi
+
+  wait_block=""
+  if (( WAIT_PID > 0 )); then
+    wait_block=$'\n'"    Wait up to 90s for PID $WAIT_PID exit"
+  fi
+
+  update_block=""
+  if (( DO_UPDATE == 1 )); then
+    update_block=$'\n'"    \"$AGY_BIN\" update </dev/null || true"
+  fi
+
+  cat <<EOF
+Dry run — no changes made:
+  Mode:        $mode
+  Launcher:    $launcher
+  Binary:      $AGY_BIN
+  Name:        $NAME
+  Session:     $SESSION
+  Update:      $DO_UPDATE
+  Delay:       ${DELAY}s
+  Wait PID:    $WAIT_PID
+  Log file:    $LOG_FILE
+  Commands:${wait_block}
+    "$AGY_BIN" remote-control stop || true${update_block}
+    sleep 1
+    $start_cmd (retry once on failure)
+    sleep 3
+    "$AGY_BIN" remote-control status || true
+EOF
+  exit 0
+fi
+
+if (( WORKER == 1 )) || (( SYNC == 1 )); then
+  run_worker
+  exit $?
+fi
+
+SELF="$(resolve_self "$0")"
+worker_args=(--_worker --name "$NAME" --delay "$DELAY")
+if (( WAIT_PID > 0 )); then
+  worker_args+=(--wait-pid "$WAIT_PID")
+fi
+if (( SESSION == 1 )); then
+  worker_args+=(--session)
+fi
+if (( DO_UPDATE == 0 )); then
+  worker_args+=(--no-update)
+fi
+
+if has_user_systemd; then
+  UNIT="agy-rc-restart-$(date +%s)-$$"
+  systemd-run --user \
+    --unit="$UNIT" \
+    --description="Restart Antigravity Remote Control daemon" \
+    --collect \
+    --no-block \
+    --setenv=AGY_BIN="$AGY_BIN" \
+    --setenv=AGY_RC_LOG="$LOG_FILE" \
+    --setenv=PATH="$PATH" \
+    -- "$SELF" "${worker_args[@]}"
+  cat <<EOF
+Queued Antigravity Remote Control restart in transient unit: $UNIT
+  Instance name: $NAME
+  Delay:         ${DELAY}s
+  Log file:      $LOG_FILE
+  Unit logs:     journalctl --user -u "$UNIT"
+  Daemon status: agy-rc-restart --status
+EOF
+else
+  prepare_log_file
+  if command -v setsid >/dev/null 2>&1; then
+    setsid nohup "$SELF" "${worker_args[@]}" >/dev/null 2>&1 < /dev/null &
+  else
+    nohup "$SELF" "${worker_args[@]}" >/dev/null 2>&1 < /dev/null &
+  fi
+  WORKER_PID=$!
+  disown "$WORKER_PID" 2>/dev/null || true
+  cat <<EOF
+Started Antigravity Remote Control restart in background (PID: $WORKER_PID)
+  Instance name: $NAME
+  Delay:         ${DELAY}s
+  Log file:      $LOG_FILE
+  Daemon status: agy-rc-restart --status
+EOF
+fi
