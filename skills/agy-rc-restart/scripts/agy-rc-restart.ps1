@@ -378,15 +378,127 @@ function Test-TaskSchedulerAvailable {
         if ($null -eq $svc -or $svc.Status -ne 'Running') {
             return $false
         }
-        foreach ($cmdName in @('Register-ScheduledTask', 'Start-ScheduledTask', 'New-ScheduledTaskAction', 'New-ScheduledTaskPrincipal', 'New-ScheduledTaskSettingsSet')) {
-            if ($null -eq (Get-Command -Name $cmdName -ErrorAction SilentlyContinue)) {
-                return $false
-            }
-        }
-        return $true
+        return ($null -ne (Get-Module -ListAvailable -Name 'ScheduledTasks' | Select-Object -First 1))
     }
     catch {
         return $false
+    }
+}
+
+function Get-ScheduledTaskState {
+    <#
+    .SYNOPSIS
+        Queries a task's state string via Schedule.Service COM without loading the ScheduledTasks CDXML module.
+    #>
+    param([string]$TaskName)
+
+    if ([string]::IsNullOrWhiteSpace($TaskName)) {
+        return $null
+    }
+
+    $sched = $null
+    try {
+        $sched = New-Object -ComObject Schedule.Service
+        $sched.Connect()
+        $task = $sched.GetFolder('\').GetTask($TaskName)
+        if ($null -eq $task) {
+            return $null
+        }
+        switch ([int]$task.State) {
+            0 { return 'Unknown' }
+            1 { return 'Disabled' }
+            2 { return 'Queued' }
+            3 { return 'Ready' }
+            4 { return 'Running' }
+            default { return [string]$task.State }
+        }
+    }
+    catch {
+        return $null
+    }
+    finally {
+        if ($null -ne $sched) {
+            try {
+                [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($sched)
+            }
+            catch {
+            }
+        }
+    }
+}
+
+function Wait-ProcessIdsExit {
+    <#
+    .SYNOPSIS
+        Waits up to TimeoutSeconds for target PIDs via OS Process.WaitForExit, falling back to Get-Process polling if access is denied.
+    #>
+    param(
+        [int[]]$ProcessIds,
+        [int]$TimeoutSeconds
+    )
+
+    $remaining = New-Object 'System.Collections.Generic.List[int]'
+    $usedFallback = $false
+    $targetPids = @($ProcessIds | Where-Object { $_ -gt 0 } | Select-Object -Unique)
+    if ($targetPids.Count -eq 0) {
+        return [pscustomobject]@{
+            RemainingPids = @()
+            UsedFallback  = $false
+        }
+    }
+
+    $deadline = [DateTime]::UtcNow.AddSeconds([Math]::Max(0, $TimeoutSeconds))
+    foreach ($targetPid in $targetPids) {
+        $proc = $null
+        $exited = $false
+        $needsFallback = $false
+        $waitMs = [Math]::Max(0, [int][Math]::Ceiling(($deadline - [DateTime]::UtcNow).TotalMilliseconds))
+
+        try {
+            $proc = [System.Diagnostics.Process]::GetProcessById($targetPid)
+            $exited = $proc.WaitForExit($waitMs)
+        }
+        catch [System.ArgumentException] {
+            $exited = $true
+        }
+        catch {
+            $needsFallback = $true
+        }
+        finally {
+            if ($null -ne $proc) {
+                $proc.Dispose()
+            }
+        }
+
+        if ($needsFallback) {
+            $usedFallback = $true
+            while ($true) {
+                $gp = Get-Process -Id $targetPid -ErrorAction SilentlyContinue
+                $isRunning = ($null -ne $gp)
+                if ($isRunning) {
+                    $gp.Dispose()
+                }
+                if (-not $isRunning) {
+                    $exited = $true
+                    break
+                }
+                $remMs = [int][Math]::Ceiling(($deadline - [DateTime]::UtcNow).TotalMilliseconds)
+                if ($remMs -le 0) {
+                    $exited = $false
+                    break
+                }
+                Start-Sleep -Milliseconds ([Math]::Min(250, $remMs))
+            }
+        }
+
+        if (-not $exited) {
+            $remaining.Add($targetPid)
+        }
+    }
+
+    return [pscustomobject]@{
+        RemainingPids = @($remaining.ToArray())
+        UsedFallback  = $usedFallback
     }
 }
 
@@ -453,9 +565,9 @@ function Show-StatusReport {
     }
 
     $wdTaskName = if (-not [string]::IsNullOrEmpty($env:AGY_WATCHDOG_TASK)) { $env:AGY_WATCHDOG_TASK } else { 'AntigravityCliDaemonWatchdog' }
-    $wdTask = Get-ScheduledTask -TaskName $wdTaskName -ErrorAction SilentlyContinue
-    if ($null -ne $wdTask) {
-        [Console]::Out.WriteLine("Watchdog task:     $wdTaskName ($($wdTask.State))")
+    $wdTaskState = Get-ScheduledTaskState -TaskName $wdTaskName
+    if ($null -ne $wdTaskState) {
+        [Console]::Out.WriteLine("Watchdog task:     $wdTaskName ($wdTaskState)")
     }
     elseif (-not [string]::IsNullOrEmpty($env:AGY_WATCHDOG_TASK)) {
         [Console]::Out.WriteLine("Watchdog task:     $wdTaskName (Not registered)")
@@ -619,17 +731,14 @@ function Invoke-Worker {
 
         if ($WaitForPid -gt 0) {
             $waitProc = Get-Process -Id $WaitForPid -ErrorAction SilentlyContinue
-            if ($null -ne $waitProc) {
+            $waitAlive = ($null -ne $waitProc)
+            if ($waitAlive) {
+                $waitProc.Dispose()
+            }
+            if ($waitAlive) {
                 Write-LogLine -Path $logPath -Message "[$(Format-Timestamp)] Waiting up to 90s for PID $WaitForPid to exit..." -MirrorStdout $MirrorStdout
-                $waitDeadline = (Get-Date).AddSeconds(90)
-                while ((Get-Date) -lt $waitDeadline) {
-                    $waitProc = Get-Process -Id $WaitForPid -ErrorAction SilentlyContinue
-                    if ($null -eq $waitProc) {
-                        break
-                    }
-                    Start-Sleep -Seconds 2
-                }
-                if ($null -eq $waitProc) {
+                $waitResult = Wait-ProcessIdsExit -ProcessIds @($WaitForPid) -TimeoutSeconds 90
+                if (@($waitResult.RemainingPids).Count -eq 0) {
                     Write-LogLine -Path $logPath -Message "[$(Format-Timestamp)] PID $WaitForPid exited cleanly." -MirrorStdout $MirrorStdout
                 }
                 else {
@@ -647,16 +756,20 @@ function Invoke-Worker {
             Write-LogLine -Path $logPath -Message "[$(Format-Timestamp)] Note: 'agy remote-control stop' returned non-zero (exit $stopRc, continuing)." -MirrorStdout $MirrorStdout
         }
 
-        # Poll until any agy.exe remote-control serve process actually exits so `agy update` cannot hit a Windows binary file lock.
-        $drainDeadline = (Get-Date).AddSeconds(15)
-        $remainingServe = @(Get-DaemonServeProcesses)
-        while ($remainingServe.Count -gt 0 -and (Get-Date) -lt $drainDeadline) {
-            Start-Sleep -Milliseconds 500
-            $remainingServe = @(Get-DaemonServeProcesses)
-        }
-        if ($remainingServe.Count -gt 0) {
-            $remPids = (@($remainingServe | ForEach-Object { $_.ProcessId }) -join ',')
-            Write-LogLine -Path $logPath -Message "[$(Format-Timestamp)] Warning: daemon agy.exe process(es) [$remPids] still present after 15s drain; proceeding." -MirrorStdout $MirrorStdout
+        # Wait on OS process handles until any agy.exe remote-control serve process exits so `agy update` cannot hit a Windows binary file lock.
+        $serveProcs = @(Get-DaemonServeProcesses)
+        if ($serveProcs.Count -gt 0) {
+            $servePids = @($serveProcs | ForEach-Object { [int]$_.ProcessId } | Where-Object { $_ -gt 0 })
+            $drainResult = Wait-ProcessIdsExit -ProcessIds $servePids -TimeoutSeconds 15
+            $remainingPids = @($drainResult.RemainingPids)
+            if ($drainResult.UsedFallback) {
+                $remainingServe = @(Get-DaemonServeProcesses)
+                $remainingPids = @($remainingServe | ForEach-Object { [int]$_.ProcessId } | Where-Object { $_ -gt 0 })
+            }
+            if ($remainingPids.Count -gt 0) {
+                $remPids = ($remainingPids -join ',')
+                Write-LogLine -Path $logPath -Message "[$(Format-Timestamp)] Warning: daemon agy.exe process(es) [$remPids] still present after 15s drain; proceeding." -MirrorStdout $MirrorStdout
+            }
         }
 
         if ($RunUpdate) {
@@ -685,8 +798,8 @@ function Invoke-Worker {
         Write-LogLine -Path $logPath -Message "[$(Format-Timestamp)] Checking daemon status..." -MirrorStdout $MirrorStdout
         [void](Invoke-NativeLogged -FilePath $ResolvedAgyBin -Arguments @('remote-control', 'status') -LogPath $logPath -MirrorStdout $MirrorStdout -TimeoutSeconds 30)
 
-        $daemonTask = Get-ScheduledTask -TaskName 'AntigravityCliDaemon' -ErrorAction SilentlyContinue
-        $taskStateStr = if ($null -ne $daemonTask) { "$($daemonTask.State)" } else { 'NotFound' }
+        $daemonTaskState = Get-ScheduledTaskState -TaskName 'AntigravityCliDaemon'
+        $taskStateStr = if ($null -ne $daemonTaskState) { $daemonTaskState } else { 'NotFound' }
         $newServe = @(Get-DaemonServeProcesses)
         $newPidsStr = if ($newServe.Count -gt 0) { (@($newServe | ForEach-Object { $_.ProcessId }) -join ',') } else { 'NONE' }
         Write-LogLine -Path $logPath -Message "[$(Format-Timestamp)] Post-start verify: AntigravityCliDaemon=$taskStateStr, serve_pid(s)=$newPidsStr" -MirrorStdout $MirrorStdout
@@ -969,7 +1082,7 @@ if ($DryRun) {
         $mode = 'foreground (--sync)'
         $launcher = 'inline'
     }
-    elseif ((Test-TaskSchedulerAvailable) -and (Test-IsElevated)) {
+    elseif ((Test-IsElevated) -and (Test-TaskSchedulerAvailable)) {
         $mode = 'detached (transient Windows Scheduled Task, S4U)'
         $launcher = 'Register-ScheduledTask + Start-ScheduledTask'
     }
@@ -1054,7 +1167,7 @@ if (-not $DoUpdate) {
 
 $launched = $false
 
-if ((Test-TaskSchedulerAvailable) -and (Test-IsElevated)) {
+if ((Test-IsElevated) -and (Test-TaskSchedulerAvailable)) {
     $epoch = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
     $candidateTaskName = "AgyRcRestart-$epoch-$PID"
     $taskWorkerArgs = $baseWorkerArgs + @('--_task-name', $candidateTaskName)

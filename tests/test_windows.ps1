@@ -26,14 +26,21 @@ $savedEnv = @{
 }
 
 try {
-    # 1. PowerShell AST syntax check
+    # 1. PowerShell AST syntax check and safety invariants
+    $psAst = $null
     foreach ($file in @($PsScript, $InstallPs)) {
         $tokens = $null
         $errors = $null
-        [void][System.Management.Automation.Language.Parser]::ParseFile($file, [ref]$tokens, [ref]$errors)
+        $parsed = [System.Management.Automation.Language.Parser]::ParseFile($file, [ref]$tokens, [ref]$errors)
         Assert-True ($errors.Count -eq 0) "PowerShell parse errors in ${file}: $($errors | Out-String)"
+        if ($file -eq $PsScript) {
+            $psAst = $parsed
+        }
     }
-    Write-Host "[PASS] PowerShell AST parse"
+    $cmdNames = @($psAst.FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] }, $true) | ForEach-Object { $_.GetCommandName() })
+    Assert-True ($cmdNames -notcontains 'Get-ScheduledTask') "agy-rc-restart.ps1 should not invoke Get-ScheduledTask directly (use Schedule.Service COM)"
+    Assert-True ($cmdNames -contains 'Register-ScheduledTask' -and $cmdNames -contains 'Start-ScheduledTask' -and $cmdNames -contains 'Unregister-ScheduledTask') "S4U task management cmdlets missing"
+    Write-Host "[PASS] PowerShell AST parse & invariants"
 
     # Prepare mock agy.cmd and sample log
     $fakeAgy = Join-Path $tmpDir 'agy.cmd'
@@ -98,6 +105,17 @@ exit /b 0
     Assert-True ($statusOut -match 'agy 9\.9\.9-test') "--status missing fake agy version"
     Assert-True ($statusOut -match 'Remote Control: stopped \(mock\)') "--status missing mock status"
     Assert-True ($statusOut -match 'Restart lock:') "--status missing lock info"
+
+    $missingTask = 'AgyNonExistentTask-' + [guid]::NewGuid().ToString('N')
+    $env:AGY_WATCHDOG_TASK = $missingTask
+    try {
+        $statusMissingOut = (& $PsExe -NoProfile -ExecutionPolicy Bypass -File $PsScript --status 2>&1) | Out-String
+        Assert-True ($LASTEXITCODE -eq 0) "--status (missing task) exit code was $LASTEXITCODE"
+        Assert-True ($statusMissingOut -match ([regex]::Escape($missingTask) + '\s+\(Not registered\)')) "--status missing Not registered for unknown task"
+    }
+    finally {
+        $env:AGY_WATCHDOG_TASK = $null
+    }
     Write-Host "[PASS] --status"
 
     # 6. Invalid argument -> exit 2
@@ -119,6 +137,85 @@ exit /b 0
     Assert-True ($installOut -match 'Dry run' -and $installOut -match 'Install skill' -and $installOut -match 'Install plugin') "install.ps1 -DryRun output mismatch"
     Assert-True (-not (Test-Path -LiteralPath (Join-Path $tmpDir 'prefix'))) "install.ps1 -DryRun created directory"
     Write-Host "[PASS] install.ps1 -DryRun"
+
+    # 8. Unit checks for PERF-01 / PERF-02 / PERF-03 (extracted safely from AST)
+    foreach ($fnName in @('Get-ScheduledTaskState', 'Wait-ProcessIdsExit', 'Test-IsElevated', 'Test-TaskSchedulerAvailable')) {
+        $fnAst = $psAst.Find({
+            param($node)
+            $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $fnName
+        }, $false)
+        Assert-True ($null -ne $fnAst) "Function $fnName not found in AST"
+        . ([scriptblock]::Create($fnAst.Extent.Text))
+    }
+
+    $elevChecks = @($psAst.FindAll({
+        param($node)
+        $node -is [System.Management.Automation.Language.BinaryExpressionAst] -and
+        $node.Operator -eq [System.Management.Automation.Language.TokenKind]::And -and
+        $node.Extent.Text -match 'Test-IsElevated.*Test-TaskSchedulerAvailable'
+    }, $true))
+    Assert-True ($elevChecks.Count -ge 2) "Test-IsElevated should short-circuit before Test-TaskSchedulerAvailable"
+    Assert-True ((Test-IsElevated) -is [bool] -and (Test-TaskSchedulerAvailable) -is [bool]) "Elevation/TaskScheduler checks must return bool"
+
+    Assert-True ($null -eq (Get-ScheduledTaskState -TaskName '')) "Get-ScheduledTaskState empty name should return null"
+    Assert-True ($null -eq (Get-ScheduledTaskState -TaskName ('AgyMissing-' + [guid]::NewGuid().ToString('N')))) "Get-ScheduledTaskState unknown task should return null"
+    $syncState = Get-ScheduledTaskState -TaskName 'Microsoft\Windows\Time Synchronization\SynchronizeTime'
+    if ($null -ne $syncState) {
+        Assert-True (@('Unknown', 'Disabled', 'Queued', 'Ready', 'Running') -contains $syncState) "Unexpected task state '$syncState'"
+    }
+
+    $emptyWait = Wait-ProcessIdsExit -ProcessIds @() -TimeoutSeconds 5
+    Assert-True (@($emptyWait.RemainingPids).Count -eq 0 -and -not $emptyWait.UsedFallback) "Empty Wait-ProcessIdsExit failed"
+
+    function Start-DummySleepProc {
+        param([int]$SleepMs)
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $PsExe
+        $psi.Arguments = "-NoProfile -NonInteractive -InputFormat None -WindowStyle Hidden -Command `"Start-Sleep -Milliseconds $SleepMs`""
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardInput = $true
+        $p = [System.Diagnostics.Process]::Start($psi)
+        $p.StandardInput.Close()
+        return $p
+    }
+
+    $fastProc = Start-DummySleepProc -SleepMs 250
+    try {
+        $fastPid = $fastProc.Id
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $fastRes = Wait-ProcessIdsExit -ProcessIds @($fastPid) -TimeoutSeconds 10
+        $sw.Stop()
+        Assert-True (@($fastRes.RemainingPids).Count -eq 0) "Short-lived dummy PID $fastPid did not exit cleanly"
+        Assert-True ($sw.ElapsedMilliseconds -lt 5000) "Wait-ProcessIdsExit took $($sw.ElapsedMilliseconds)ms for 250ms process"
+
+        $fastProc.Dispose()
+        $fastProc = $null
+        $deadRes = Wait-ProcessIdsExit -ProcessIds @($fastPid) -TimeoutSeconds 5
+        Assert-True (@($deadRes.RemainingPids).Count -eq 0) "Already-exited PID $fastPid should return no remaining PIDs"
+    }
+    finally {
+        if ($null -ne $fastProc) {
+            if (-not $fastProc.HasExited) {
+                try { $fastProc.Kill() } catch {}
+            }
+            $fastProc.Dispose()
+        }
+    }
+
+    $slowProc = Start-DummySleepProc -SleepMs 10000
+    try {
+        $slowPid = $slowProc.Id
+        $slowRes = Wait-ProcessIdsExit -ProcessIds @($slowPid) -TimeoutSeconds 1
+        Assert-True (@($slowRes.RemainingPids) -contains $slowPid) "Timed-out PID $slowPid should be returned in RemainingPids"
+    }
+    finally {
+        if (-not $slowProc.HasExited) {
+            try { $slowProc.Kill() } catch {}
+        }
+        $slowProc.Dispose()
+    }
+    Write-Host "[PASS] PERF-01/02/03 unit & invariant checks"
 
     Write-Host "All agy-rc-restart Windows tests passed."
 }

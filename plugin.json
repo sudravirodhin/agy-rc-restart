@@ -1,7 +1,7 @@
 {
   "name": "agy-rc-restart",
   "displayName": "Antigravity Remote Control Restarter",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Safely update agy and restart or inspect the Antigravity Remote Control daemon in an isolated background session across Linux, macOS, WSL, and Windows.",
   "author": {
     "name": "sudravirodhin",
