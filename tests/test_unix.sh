@@ -72,6 +72,7 @@ unset AGY_RC_NAME || true
 # 2. --help
 help_out="$("$SCRIPT" --help)"
 assert_contains "$help_out" "--wait-pid" "--help"
+assert_contains "$help_out" "--reload-only" "--help"
 assert_contains "$help_out" "--status" "--help"
 assert_contains "$help_out" "--logs" "--help"
 echo "[PASS] --help"
@@ -83,6 +84,10 @@ assert_contains "$dry_out" "Session:     1" "--dry-run"
 assert_contains "$dry_out" "Update:      0" "--dry-run"
 assert_contains "$dry_out" "Delay:       5s" "--dry-run"
 assert_contains "$dry_out" "Wait PID:    12345" "--dry-run"
+
+reload_dry_out="$("$SCRIPT" --dry-run --reload-only --delay 5)"
+assert_contains "$reload_dry_out" "Update:      0" "--dry-run --reload-only"
+assert_contains "$reload_dry_out" "Delay:       5s" "--dry-run --reload-only"
 echo "[PASS] --dry-run"
 
 # 4. --logs

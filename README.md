@@ -1,10 +1,12 @@
 # agy-rc-restart
 
-Cross-platform (**Linux, macOS, WSL, BSD, and Windows**) detached updater, restarter, and diagnostic CLI + Antigravity skill/plugin for the Antigravity Remote Control daemon (`AntigravityCliDaemon`).
+Cross-platform (**Linux, macOS, WSL, BSD, and Windows**) detached Remote Control restarter, sidebar/config reloader, diagnostic CLI, and fallback updater (`AntigravityCliDaemon`).
 
 ## Why `agy-rc-restart`?
 
-When running commands from inside an active Antigravity Remote Control session (`agy remote-control serve`), executing `agy remote-control stop` directly kills the daemon hosting your current shell mid-turn—severing the connection before `agy update` or `agy remote-control start` can run.
+> **Note on CLI updates:** Antigravity's built-in Web UI updater now handles routine `agy` updates cleanly on its own. Where `agy-rc-restart` remains essential—especially paired with **[`agy-project-organizer`](https://github.com/sudravirodhin/agy-project-organizer)**—is safely pushing edited `~/.gemini/config/projects/*.json` sidebar configurations live (`--reload-only --delay 5`), inspecting daemon health/logs (`--status`, `--logs`), and performing fallback CLI updates without severing an active Remote Control turn.
+
+When running commands from inside an active Antigravity Remote Control session (`agy remote-control serve`), executing `agy remote-control stop` directly kills the daemon hosting your current shell mid-turn—severing the connection before `agy remote-control start` (or an optional `agy update`) can run.
 
 `agy-rc-restart` detaches a lightweight worker into an OS-isolated background execution context so the calling turn can finish cleanly before the daemon bounces:
 
@@ -64,11 +66,12 @@ agy-rc-restart --dry-run
 agy-rc-restart --logs
 agy-rc-restart --logs 50
 
-# Update `agy` and bounce daemon detached with a 5s grace period (recommended inside agent turns)
-agy-rc-restart --delay 5
-
 # Fast sidebar/config reload without updating `agy` (e.g., after editing ~/.gemini/config/projects/*.json)
-agy-rc-restart --no-update --delay 5
+agy-rc-restart --reload-only --delay 5
+agy-rc-restart --no-update --delay 5    # equivalent; on Windows PowerShell -ReloadOnly is also accepted
+
+# Fallback detached `agy update` + daemon restart with a 5s grace period
+agy-rc-restart --delay 5
 
 # Override Remote Control instance name or wait for an interactive agy PID to exit first
 agy-rc-restart --name "workstation" --wait-pid 12345 --delay 2

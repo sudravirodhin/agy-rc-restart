@@ -1,12 +1,15 @@
 ---
 name: agy-rc-restart
 description: >-
-  Safely update `agy` and restart or inspect the Antigravity Remote Control
-  daemon (`AntigravityCliDaemon`) in an isolated background session across Linux,
-  macOS, WSL, and Windows via `agy-rc-restart`. Use whenever the user asks to
-  update the `agy` CLI, restart Remote Control, reload
-  `~/.gemini/config/projects/*.json` sidebar changes, inspect daemon health, or
-  read restart logs.
+  Safely reload `~/.gemini/config/projects/*.json` sidebar changes
+  (`--reload-only`), inspect Antigravity Remote Control daemon health
+  (`AntigravityCliDaemon`), or run a fallback `agy` update in an isolated
+  background session across Linux, macOS, WSL, and Windows via `agy-rc-restart`.
+  Routine `agy` CLI updates are now covered by the built-in Web UI updater,
+  while `agy-rc-restart` remains essential alongside `agy-project-organizer` for
+  detached sidebar reloads and daemon diagnostics. Use whenever the user asks to
+  reload sidebar project configs, restart Remote Control, inspect daemon health,
+  read restart logs, or update `agy` from the terminal.
 ---
 
 # Antigravity Remote Control Restarter
@@ -36,16 +39,19 @@ agy-rc-restart --logs
 agy-rc-restart --logs 50
 ```
 
-## Restarting or Updating `agy`
+## Reloading Sidebar Configs or Restarting Daemon
+
+> Routine `agy` CLI updates are now handled by Antigravity's built-in Web UI updater; use `--reload-only` (or `--no-update`) by default for fast sidebar/config reloads after editing `~/.gemini/config/projects/*.json`, and omit `--reload-only` only when an explicit CLI fallback update is requested.
 
 Always run `agy-rc-restart --dry-run` first if verifying flags, launcher mode, or instance names:
 
 ```bash
-# Update `agy` and restart Remote Control detached after a 5s grace period
-agy-rc-restart --delay 5
-
 # Fast sidebar/config reload only (skip `agy update`), e.g. after editing ~/.gemini/config/projects/*.json
-agy-rc-restart --no-update --delay 5
+agy-rc-restart --reload-only --delay 5
+agy-rc-restart --no-update --delay 5   # alias; -ReloadOnly also works on Windows
+
+# Fallback: update `agy` and restart Remote Control detached after a 5s grace period
+agy-rc-restart --delay 5
 
 # Custom instance name override (defaults to local hostname, or AGY_RC_NAME)
 agy-rc-restart --name "<instance-name>" --delay 5

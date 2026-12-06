@@ -82,7 +82,7 @@ usage() {
   cat <<'EOF'
 Usage: agy-rc-restart [options]
 
-Update `agy` and restart the Antigravity Remote Control daemon detached in the background like a service.
+Detached restarter, sidebar/config reloader, diagnostics CLI, and optional updater for the Antigravity Remote Control daemon.
 
 Options:
   --name <name>     Instance name for `agy remote-control start --name`
@@ -92,6 +92,7 @@ EOF
   --session         Pass --session to `agy remote-control start` (login-scoped)
   --no-update       Skip running `agy update` before starting the daemon
   --skip-update     Alias for --no-update
+  --reload-only     Alias for --no-update (fast sidebar/config reload without updating agy)
   --delay <secs>    Seconds to wait before stopping (default: 1 detached, 0 with --sync)
   --wait-pid <pid>  Wait up to 90s for an interactive agy PID to exit before stopping
   --sync            Run inline in the foreground instead of detaching
@@ -413,7 +414,7 @@ while (($# > 0)); do
       SESSION=1
       shift
       ;;
-    --no-update|--skip-update)
+    --no-update|--skip-update|--reload-only)
       DO_UPDATE=0
       shift
       ;;

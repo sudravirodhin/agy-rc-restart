@@ -67,7 +67,7 @@ exit /b 0
     # 2. --help
     $helpOut = (& $PsExe -NoProfile -ExecutionPolicy Bypass -File $PsScript --help 2>&1) | Out-String
     Assert-True ($LASTEXITCODE -eq 0) "--help exit code was $LASTEXITCODE"
-    Assert-True ($helpOut -match '--wait-pid' -and $helpOut -match '--watchdog-flag' -and $helpOut -match '--status' -and $helpOut -match '--logs') "--help missing expected flags"
+    Assert-True ($helpOut -match '--wait-pid' -and $helpOut -match '--reload-only' -and $helpOut -match '--watchdog-flag' -and $helpOut -match '--status' -and $helpOut -match '--logs') "--help missing expected flags"
     Write-Host "[PASS] --help"
 
     # 3. --dry-run with defaults and custom flags
@@ -80,6 +80,12 @@ exit /b 0
     Assert-True ($dryOut -match 'Delay:\s+5s') "--dry-run missing Delay: 5s"
     Assert-True ($dryOut -match 'Wait PID:\s+99999') "--dry-run missing Wait PID: 99999"
     Assert-True ($dryOut -match [regex]::Escape($flagPath)) "--dry-run missing custom watchdog flag"
+
+    foreach ($reloadFlag in @('--reload-only', '-ReloadOnly')) {
+        $reloadDry = (& $PsExe -NoProfile -ExecutionPolicy Bypass -File $PsScript --dry-run $reloadFlag --delay 5 2>&1) | Out-String
+        Assert-True ($LASTEXITCODE -eq 0) "$reloadFlag --dry-run exit code was $LASTEXITCODE"
+        Assert-True ($reloadDry -match 'Update:\s+0' -and $reloadDry -match 'Delay:\s+5s') "$reloadFlag --dry-run missing Update: 0 / Delay: 5s"
+    }
 
     $expectedHost = if (-not [string]::IsNullOrEmpty($env:COMPUTERNAME)) { $env:COMPUTERNAME.ToLowerInvariant() } else { [System.Net.Dns]::GetHostName().Split('.')[0].ToLowerInvariant() }
     $dryDefault = (& $PsExe -NoProfile -ExecutionPolicy Bypass -File $PsScript --dry-run 2>&1) | Out-String

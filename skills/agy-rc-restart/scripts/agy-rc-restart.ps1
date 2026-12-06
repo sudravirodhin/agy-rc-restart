@@ -44,7 +44,7 @@ function Get-UsageText {
     return @'
 Usage: agy-rc-restart [options]
 
-Update `agy` and restart the Antigravity Remote Control daemon detached in the background like a service.
+Detached restarter, sidebar/config reloader, diagnostics CLI, and optional updater for the Antigravity Remote Control daemon.
 
 Options:
   --name <name>           Instance name for `agy remote-control start --name`
@@ -52,6 +52,7 @@ Options:
   --session               Pass --session to `agy remote-control start` (login-scoped)
   --no-update             Skip running `agy update` before starting the daemon
   --skip-update           Alias for --no-update
+  --reload-only           Alias for --no-update (also -ReloadOnly; fast sidebar/config reload)
   --delay <secs>          Seconds to wait before stopping (default: 1 detached, 0 with --sync)
   --wait-pid <pid>        Wait up to 90s for an interactive agy.exe PID to exit before stopping
   --watchdog-flag <path>  Optional pause flag file created during restart (or $env:AGY_WATCHDOG_DISABLE_FLAG)
@@ -862,7 +863,7 @@ while ($i -lt $scriptArgs.Count) {
             $i += 1
             continue
         }
-        '^--(no|skip)-update$' {
+        '^(--(no|skip)-update|--reload-only|-ReloadOnly)$' {
             $DoUpdate = $false
             $i += 1
             continue

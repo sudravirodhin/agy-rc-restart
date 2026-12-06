@@ -1,0 +1,14 @@
+{
+  "name": "agy-rc-restart",
+  "version": "1.1.0",
+  "description": "Cross-platform detached restarter, sidebar reloader, diagnostics CLI, and fallback updater for Antigravity Remote Control",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "test": "./tests/test_unix.sh",
+    "cache:refresh": "node tools/refresh_cache.mjs"
+  }
+}

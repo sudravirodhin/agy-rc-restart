@@ -1,8 +1,8 @@
 {
   "name": "agy-rc-restart",
   "displayName": "Antigravity Remote Control Restarter",
-  "version": "1.0.1",
-  "description": "Safely update agy and restart or inspect the Antigravity Remote Control daemon in an isolated background session across Linux, macOS, WSL, and Windows.",
+  "version": "1.1.0",
+  "description": "Safely reload Remote Control sidebar/project config (--reload-only), inspect daemon health (--status/--logs), and run optional detached CLI updates in an isolated background session across Linux, macOS, WSL, and Windows.",
   "author": {
     "name": "sudravirodhin",
     "url": "https://github.com/sudravirodhin"
@@ -11,8 +11,8 @@
   "repository": "https://github.com/sudravirodhin/agy-rc-restart",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
+    "Reload Remote Control config safely after sidebar project changes (--reload-only)",
     "Check Remote Control daemon status and recent restart logs",
-    "Update agy and restart Remote Control safely in the background",
-    "Reload Remote Control config without updating agy"
+    "Run a fallback detached agy update and restart Remote Control"
   ]
 }
