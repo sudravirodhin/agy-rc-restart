@@ -428,6 +428,28 @@ function Get-ScheduledTaskState {
     }
 }
 
+function Get-NonElevatedBootDaemonError {
+    param(
+        [bool]$IsElevated,
+        [bool]$UseSession,
+        [AllowNull()][string]$DaemonTaskState
+    )
+
+    if ($IsElevated -or $UseSession -or [string]::IsNullOrEmpty($DaemonTaskState)) {
+        return $null
+    }
+
+    return @"
+Error: Cannot restart Windows boot daemon '\AntigravityCliDaemon' (state: $DaemonTaskState) from a non-elevated shell.
+Running non-elevated stops the Session-0 daemon and relaunches agy.exe in your interactive desktop (Session 1), causing visible Command Prompt / Windows Terminal popups and fighting the watchdog.
+
+To restart safely:
+  1. Re-run 'agy-rc-restart' from an elevated (Run as administrator) terminal, OR
+  2. Run '/agy-rc-restart' (or 'agy-rc-restart --reload-only --delay 5') from an Antigravity Web UI chat (runs elevated in Session 0), OR
+  3. Pass '--session' explicitly only if you intentionally want a non-elevated login-scoped daemon.
+"@
+}
+
 function Wait-ProcessIdsExit {
     <#
     .SYNOPSIS
@@ -553,11 +575,19 @@ function Show-StatusReport {
         [Console]::Out.WriteLine("  $line")
     }
 
+    $daemonTaskState = Get-ScheduledTaskState -TaskName 'AntigravityCliDaemon'
     $serveProcs = @(Get-DaemonServeProcesses)
     if ($serveProcs.Count -gt 0) {
         $procSummary = @($serveProcs | ForEach-Object {
             $started = if ($_.CreationDate) { $_.CreationDate.ToString('yyyy-MM-dd HH:mm:ss') } else { 'unknown' }
-            "PID $($_.ProcessId) (started $started)"
+            $sess = if ($null -ne $_.SessionId) { $_.SessionId } else { 'unknown' }
+            $sessWarn = if ($null -ne $_.SessionId -and [int]$_.SessionId -ne 0 -and -not [string]::IsNullOrEmpty($daemonTaskState)) {
+                ' [WARNING: interactive session - may open console popups]'
+            }
+            else {
+                ''
+            }
+            "PID $($_.ProcessId) (session $sess$sessWarn, started $started)"
         }) -join ', '
         [Console]::Out.WriteLine("Daemon process:    $procSummary")
     }
@@ -802,7 +832,7 @@ function Invoke-Worker {
         $daemonTaskState = Get-ScheduledTaskState -TaskName 'AntigravityCliDaemon'
         $taskStateStr = if ($null -ne $daemonTaskState) { $daemonTaskState } else { 'NotFound' }
         $newServe = @(Get-DaemonServeProcesses)
-        $newPidsStr = if ($newServe.Count -gt 0) { (@($newServe | ForEach-Object { $_.ProcessId }) -join ',') } else { 'NONE' }
+        $newPidsStr = if ($newServe.Count -gt 0) { (@($newServe | ForEach-Object { "$($_.ProcessId)(session=$($_.SessionId))" }) -join ',') } else { 'NONE' }
         Write-LogLine -Path $logPath -Message "[$(Format-Timestamp)] Post-start verify: AntigravityCliDaemon=$taskStateStr, serve_pid(s)=$newPidsStr" -MirrorStdout $MirrorStdout
 
         Write-LogLine -Path $logPath -Message "[$(Format-Timestamp)] Restart sequence finished." -MirrorStdout $MirrorStdout
@@ -1079,7 +1109,15 @@ if ($DryRun) {
         $startCmd += ' --session'
     }
 
-    if ($Sync) {
+    $isElevated = Test-IsElevated
+    $existingDaemonTaskState = Get-ScheduledTaskState -TaskName 'AntigravityCliDaemon'
+    $elevationBlockMsg = Get-NonElevatedBootDaemonError -IsElevated $isElevated -UseSession $Session -DaemonTaskState $existingDaemonTaskState
+
+    if ($null -ne $elevationBlockMsg) {
+        $mode = "blocked (non-elevated shell cannot restart Session-0 \AntigravityCliDaemon [$existingDaemonTaskState])"
+        $launcher = 'none (re-run elevated, via Antigravity chat, or with --session)'
+    }
+    elseif ($Sync) {
         $mode = 'foreground (--sync)'
         $launcher = 'inline'
     }
@@ -1125,8 +1163,19 @@ Dry run - no changes made:
     Start-Sleep -Seconds 3
     "$AgyBin" remote-control status || true
 "@
+    if ($null -ne $elevationBlockMsg) {
+        $dryOutput += "`n`n$elevationBlockMsg"
+    }
     [Console]::Out.WriteLine($dryOutput)
     exit 0
+}
+
+$isElevated = Test-IsElevated
+$existingDaemonTaskState = Get-ScheduledTaskState -TaskName 'AntigravityCliDaemon'
+$elevationBlockMsg = Get-NonElevatedBootDaemonError -IsElevated $isElevated -UseSession $Session -DaemonTaskState $existingDaemonTaskState
+if ($null -ne $elevationBlockMsg) {
+    Write-StdErr $elevationBlockMsg
+    exit 1
 }
 
 if ($Worker -or $Sync) {

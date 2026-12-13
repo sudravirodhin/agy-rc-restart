@@ -21,7 +21,7 @@ Use `agy-rc-restart` (on `PATH`, e.g. `~/.local/bin/agy-rc-restart`, or directly
 - **Never run `agy remote-control stop` or `agy remote-control start` directly** inside an agent `run_command` shell — stopping the daemon from a daemon-hosted shell kills the caller mid-turn.
 - **Never restart while other conversations, subagents, or background tasks are active**, and never bounce the daemon without explicit user authorization.
 - **Always pass `--delay 5`** when queuing a restart from an active Antigravity session so the agent turn completes before the daemon disconnects.
-- **Windows launcher safety:** Never register an `Interactive` Scheduled Task and never fall back to `Start-Process`. `agy-rc-restart.ps1` uses a transient Session-0 **S4U** Scheduled Task when elevated, or detached **CIM/WMI `Win32_Process.Create`** (`CreateFlags = 16`, `ShowWindow = 0`) when non-elevated.
+- **Windows launcher safety:** Never register an `Interactive` Scheduled Task and never fall back to `Start-Process`. `agy-rc-restart.ps1` uses a transient Session-0 **S4U** Scheduled Task when elevated, or detached **CIM/WMI `Win32_Process.Create`** (`CreateFlags = 16`, `ShowWindow = 0`) when non-elevated. When `\AntigravityCliDaemon` is registered as a Session-0 boot task on Windows, `agy-rc-restart.ps1` fails closed from non-elevated shells (unless `--session` is explicitly passed) so it cannot demote the daemon into interactive Session 1 and cause visible console popups.
 
 ## Read-Only Diagnostics
 
@@ -67,7 +67,7 @@ agy-rc-restart --sync
 
 - **Linux (systemd user session):** Launches an isolated transient unit (`systemd-run --user --collect --no-block`) outside the daemon's own cgroup. If a terminal sandbox blocks host user D-Bus (`systemctl --user show-environment`), re-run **only** the `agy-rc-restart` command outside the sandbox so it queues a real host-side unit.
 - **macOS / WSL / non-systemd Unix:** Detaches via `setsid nohup` (or `nohup`) + `disown`. Logs to `${XDG_CACHE_HOME:-~/.cache}/antigravity/rc-restart.log` (or `AGY_RC_LOG`), rotates above `512 KB`, and uses an atomic lock directory (`rc-restart.lock.d`).
-- **Windows:** Uses a transient Session-0 `S4U` Scheduled Task (when elevated) or headless CIM/WMI `Win32_Process.Create` (when non-elevated), drains `agy.exe remote-control serve` up to `15s` before `agy update` to avoid binary locks, logs UTF-8 to `%LOCALAPPDATA%\antigravity\cache\rc-restart.log`, and optionally creates/clears an external watchdog pause file if `--watchdog-flag <path>` or `AGY_WATCHDOG_DISABLE_FLAG` is configured.
+- **Windows:** Uses a transient Session-0 `S4U` Scheduled Task (when elevated) or headless CIM/WMI `Win32_Process.Create` (when non-elevated), fails closed if run non-elevated while a Session-0 `\AntigravityCliDaemon` boot task is registered (unless `--session` is explicitly passed, preventing Session-1 console-window popups), drains `agy.exe remote-control serve` up to `15s` before `agy update` to avoid binary locks, logs UTF-8 to `%LOCALAPPDATA%\antigravity\cache\rc-restart.log`, and optionally creates/clears an external watchdog pause file if `--watchdog-flag <path>` or `AGY_WATCHDOG_DISABLE_FLAG` is configured.
 
 ## After Queuing a Restart
 

@@ -4,7 +4,7 @@ Sources: `skills/agy-rc-restart/scripts/{agy-rc-restart,agy-rc-restart.ps1}`
 ## 1. Session & Detachment Rules
 - **Never stop daemon synchronously inside an active session:** Running `agy remote-control stop` from a daemon-hosted shell terminates the active turn before `start` runs. Always detach via `agy-rc-restart --reload-only --delay 5` (or omit `--reload-only` when a fallback CLI update is needed).
 - **POSIX detachment:** Uses `systemd-run --user --collect --no-block` when user systemd is reachable, otherwise `setsid nohup` / `nohup` + `disown`, serialized by atomic `rc-restart.lock.d` mkdir lock (`agy-rc-restart:268,315`).
-- **Windows detachment (no console popup):** Uses a transient Session-0 **S4U** Scheduled Task (`Register-ScheduledTask`, auto-unregistered in `finally`) when elevated AND `Test-TaskSchedulerAvailable` short-circuits cleanly; falls back to headless CIM/WMI `Win32_Process.Create` (`CreateFlags = 16`, `ShowWindow = 0`) when non-elevated. Never use `Interactive` tasks or `Start-Process`.
+- **Windows detachment (no console popup):** Uses a transient Session-0 **S4U** Scheduled Task (`Register-ScheduledTask`, auto-unregistered in `finally`) when elevated AND `Test-TaskSchedulerAvailable` short-circuits cleanly; falls back to headless CIM/WMI `Win32_Process.Create` (`CreateFlags = 16`, `ShowWindow = 0`) when non-elevated. `Get-NonElevatedBootDaemonError` fails closed when non-elevated and `\AntigravityCliDaemon` exists (unless `--session` is explicitly passed) so the daemon cannot be demoted into interactive Session 1. Never use `Interactive` tasks or `Start-Process`.
 
 ## 2. Logs & Locks
 | Item | Limit / Behavior | Source Ref |

@@ -1,7 +1,7 @@
 {
   "name": "agy-rc-restart",
   "displayName": "Antigravity Remote Control Restarter",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Safely reload Remote Control sidebar/project config (--reload-only), inspect daemon health (--status/--logs), and run optional detached CLI updates in an isolated background session across Linux, macOS, WSL, and Windows.",
   "author": {
     "name": "sudravirodhin",

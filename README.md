@@ -21,9 +21,11 @@ When running commands from inside an active Antigravity Remote Control session (
 | **Linux (systemd user session)** | Transient user unit (`systemd-run --user --collect --no-block`) | `~/.cache/antigravity/rc-restart.log` | Atomic dir `rc-restart.lock.d` |
 | **macOS / WSL / BSD / non-systemd Unix** | `setsid nohup` / `nohup` + `disown` | `${XDG_CACHE_HOME:-~/.cache}/antigravity/rc-restart.log` | Atomic dir `rc-restart.lock.d` |
 | **Windows 11 / PowerShell 5.1+ (elevated)** | Transient Session-0 **S4U** Scheduled Task (auto-unregisters in `finally`) | `%LOCALAPPDATA%\antigravity\cache\rc-restart.log` | Exclusive lock file `rc-restart.lock` |
-| **Windows 11 / PowerShell 5.1+ (non-elevated)** | Headless `Win32_Process.Create` via CIM/WMI (`CreateFlags = 16`, `ShowWindow = 0`) | `%LOCALAPPDATA%\antigravity\cache\rc-restart.log` | Exclusive lock file `rc-restart.lock` |
+| **Windows 11 / PowerShell 5.1+ (non-elevated)** | Headless `Win32_Process.Create` via CIM/WMI (`CreateFlags = 16`, `ShowWindow = 0`); fails closed if Session-0 `\AntigravityCliDaemon` boot task exists unless `--session` is passed | `%LOCALAPPDATA%\antigravity\cache\rc-restart.log` | Exclusive lock file `rc-restart.lock` |
 
 > **Note:** On Windows, Git Bash / MSYS2 / Cygwin automatically delegates `skills/agy-rc-restart/scripts/agy-rc-restart` to `agy-rc-restart.ps1` so both shells share identical behavior and safety guarantees.
+>
+> **Windows Session-0 Boot Daemon Safety:** When `\AntigravityCliDaemon` is registered as a Session-0 boot task on Windows, running `agy-rc-restart` from a **non-elevated** shell refuses to run (unless `--session` is explicitly passed) rather than demoting the daemon into interactive Session 1—which would open visible Command Prompt / Windows Terminal popups and fight any watchdog. Re-run from an elevated (`Run as administrator`) terminal or trigger `/agy-rc-restart` from an Antigravity Web UI chat instead.
 
 ## Installation
 

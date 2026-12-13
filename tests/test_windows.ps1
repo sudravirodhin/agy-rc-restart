@@ -223,6 +223,88 @@ exit /b 0
     }
     Write-Host "[PASS] PERF-01/02/03 unit & invariant checks"
 
+    # 9. Non-elevated boot daemon guard checks
+    $guardAst = $psAst.Find({
+        param($node)
+        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Get-NonElevatedBootDaemonError'
+    }, $false)
+    Assert-True ($null -ne $guardAst) "Function Get-NonElevatedBootDaemonError not found in AST"
+    . ([scriptblock]::Create($guardAst.Extent.Text))
+
+    $guardRunning = Get-NonElevatedBootDaemonError -IsElevated $false -UseSession $false -DaemonTaskState 'Running'
+    Assert-True (-not [string]::IsNullOrEmpty($guardRunning) -and $guardRunning -match '\\AntigravityCliDaemon' -and $guardRunning -match 'Session 1') "Non-elevated Running boot task should return error"
+    $guardReady = Get-NonElevatedBootDaemonError -IsElevated $false -UseSession $false -DaemonTaskState 'Ready'
+    Assert-True (-not [string]::IsNullOrEmpty($guardReady)) "Non-elevated Ready boot task should return error"
+    Assert-True ($null -eq (Get-NonElevatedBootDaemonError -IsElevated $true -UseSession $false -DaemonTaskState 'Running')) "Elevated caller should not be blocked"
+    Assert-True ($null -eq (Get-NonElevatedBootDaemonError -IsElevated $false -UseSession $true -DaemonTaskState 'Running')) "--session caller should not be blocked"
+    Assert-True ($null -eq (Get-NonElevatedBootDaemonError -IsElevated $false -UseSession $false -DaemonTaskState $null)) "Missing boot task (null) should not be blocked"
+    Assert-True ($null -eq (Get-NonElevatedBootDaemonError -IsElevated $false -UseSession $false -DaemonTaskState '')) "Missing boot task (empty) should not be blocked"
+
+    $psSrcText = [System.IO.File]::ReadAllText($PsScript, $utf8NoBom)
+    $elevFnAst = $psAst.Find({
+        param($node)
+        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Test-IsElevated'
+    }, $false)
+    $taskStateFnAst = $psAst.Find({
+        param($node)
+        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Get-ScheduledTaskState'
+    }, $false)
+    Assert-True ($null -ne $elevFnAst -and $null -ne $taskStateFnAst) "Required functions missing for stubbed non-elevated test"
+
+    $stubSrc = $psSrcText.Replace($elevFnAst.Extent.Text, "function Test-IsElevated {`n    return `$false`n}")
+    $stubSrc = $stubSrc.Replace($taskStateFnAst.Extent.Text, "function Get-ScheduledTaskState {`n    param([string]`$TaskName)`n    if (`$TaskName -eq 'AntigravityCliDaemon') { return 'Running' }`n    return `$null`n}")
+    Assert-True ($stubSrc -ne $psSrcText -and $stubSrc -match "return 'Running'") "Failed to stub Test-IsElevated and Get-ScheduledTaskState"
+
+    $stubPsScript = Join-Path $tmpDir 'agy-rc-restart-nonelev.ps1'
+    [System.IO.File]::WriteAllText($stubPsScript, $stubSrc, $utf8NoBom)
+
+    function Invoke-StubbedCli {
+        param([string[]]$CliArgs)
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $PsExe
+        $argStr = '-NoProfile -ExecutionPolicy Bypass -File "' + $stubPsScript + '"'
+        if ($CliArgs.Count -gt 0) {
+            $argStr += ' ' + ($CliArgs -join ' ')
+        }
+        $psi.Arguments = $argStr
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.CreateNoWindow = $true
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        try {
+            $outTask = $proc.StandardOutput.ReadToEndAsync()
+            $errTask = $proc.StandardError.ReadToEndAsync()
+            $proc.WaitForExit()
+            [void][System.Threading.Tasks.Task]::WaitAll(@([System.Threading.Tasks.Task]$outTask, [System.Threading.Tasks.Task]$errTask))
+            return [pscustomobject]@{
+                ExitCode = $proc.ExitCode
+                StdOut   = $outTask.Result
+                StdErr   = $errTask.Result
+            }
+        }
+        finally {
+            $proc.Dispose()
+        }
+    }
+
+    $stubDry = Invoke-StubbedCli -CliArgs @('--dry-run')
+    Assert-True ($stubDry.ExitCode -eq 0 -and ($stubDry.StdOut + "`n" + $stubDry.StdErr) -match 'blocked \(non-elevated shell cannot restart Session-0 \\AntigravityCliDaemon \[Running\]\)') "Stubbed non-elevated --dry-run should report blocked"
+
+    $stubDefault = Invoke-StubbedCli -CliArgs @()
+    Assert-True ($stubDefault.ExitCode -eq 1 -and $stubDefault.StdErr -match "Cannot restart Windows boot daemon '\\AntigravityCliDaemon'") "Stubbed non-elevated default run should fail closed with exit 1"
+
+    $stubSync = Invoke-StubbedCli -CliArgs @('--sync')
+    Assert-True ($stubSync.ExitCode -eq 1 -and $stubSync.StdErr -match "Cannot restart Windows boot daemon '\\AntigravityCliDaemon'") "Stubbed non-elevated --sync should fail closed with exit 1"
+
+    $stubSessionDry = Invoke-StubbedCli -CliArgs @('--session', '--dry-run')
+    Assert-True ($stubSessionDry.ExitCode -eq 0 -and $stubSessionDry.StdOut -match 'CIM Win32_Process\.Create, headless' -and $stubSessionDry.StdOut -notmatch 'blocked') "Stubbed non-elevated --session --dry-run should allow CIM fallback"
+
+    $stubStatus = Invoke-StubbedCli -CliArgs @('--status')
+    Assert-True ($stubStatus.ExitCode -eq 0 -and $stubStatus.StdOut -match 'agy 9\.9\.9-test') "Stubbed non-elevated --status should succeed"
+
+    Write-Host "[PASS] Non-elevated boot daemon guard checks"
+
     Write-Host "All agy-rc-restart Windows tests passed."
 }
 finally {
