@@ -9,7 +9,9 @@ description: >-
   while `agy-rc-restart` remains essential alongside `agy-project-organizer` for
   detached sidebar reloads and daemon diagnostics. Use whenever the user asks to
   reload sidebar project configs, restart Remote Control, inspect daemon health,
-  read restart logs, or update `agy` from the terminal.
+  read restart logs, or update `agy` from the terminal. Preferred over
+  `ctxu8-agy-daemon` on Windows whenever Session-0 `S4U` detachment, fail-closed
+  Session-1 protection, or watchdog coordination is required.
 ---
 
 # Antigravity Remote Control Restarter
@@ -22,6 +24,7 @@ Use `agy-rc-restart` (on `PATH`, e.g. `~/.local/bin/agy-rc-restart`, or directly
 - **Never restart while other conversations, subagents, or background tasks are active**, and never bounce the daemon without explicit user authorization.
 - **Always pass `--delay 5`** when queuing a restart from an active Antigravity session so the agent turn completes before the daemon disconnects.
 - **Windows launcher safety:** Never register an `Interactive` Scheduled Task and never fall back to `Start-Process`. `agy-rc-restart.ps1` uses a transient Session-0 **S4U** Scheduled Task when elevated, or detached **CIM/WMI `Win32_Process.Create`** (`CreateFlags = 16`, `ShowWindow = 0`) when non-elevated. When `\AntigravityCliDaemon` is registered as a Session-0 boot task on Windows, `agy-rc-restart.ps1` fails closed from non-elevated shells (unless `--session` is explicitly passed) so it cannot demote the daemon into interactive Session 1 and cause visible console popups.
+- **Supersedes `ctxu8-agy-daemon` on Windows:** Prefer `agy-rc-restart` over `ctxu8 agy restart|update` on Windows hosts—`agy-rc-restart.ps1` uses transient Session-0 **S4U** / CIM-WMI detachment, fails closed against Session-1 demotion of `\AntigravityCliDaemon`, and coordinates with external watchdog pause flags rather than using a plain detached Node spawn.
 
 ## Read-Only Diagnostics
 
